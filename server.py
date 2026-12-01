@@ -1305,6 +1305,7 @@ def require_auth():
             '/api/simulation/terminal',
             '/api/simulation/live_orders',
             '/api/simulation/live_data',
+            '/api/simulation/sync_audit',
             '/api/simulation/backtest',
             '/api/telegram/send_open_positions',
             '/api/v8/market/regime',
@@ -2961,6 +2962,33 @@ def api_system_push_trades():
                         int(t.get('hold_minutes') or 0)
                     ))
                 saved += 1
+            # İlgili tarih ve sahip için equity_log satırını trades üzerinden güncelle
+            _reconcile_pairs = {(t.get('owner') or target_owner, t.get('date_str')) for t in trades if t.get('date_str')}
+            _reconcile_pairs |= {('local:nebioglur', t.get('date_str')) for t in trades if t.get('date_str')}
+            for _ro, _rd in _reconcile_pairs:
+                try:
+                    cur.execute(
+                        "SELECT COALESCE(SUM(realized_pnl), 0.0) as pnl, COUNT(*) as n, "
+                        "COALESCE(SUM(CASE WHEN exit_time IS NOT NULL AND realized_pnl > 0 THEN 1 ELSE 0 END), 0) as wins "
+                        "FROM trades WHERE owner=? AND date_str=?",
+                        (_ro, _rd)
+                    )
+                    _agg = cur.fetchone()
+                    _dpnl = float((_agg['pnl'] if hasattr(_agg, 'keys') else _agg[0]) or 0.0)
+                    _dn = int((_agg['n'] if hasattr(_agg, 'keys') else _agg[1]) or 0)
+                    _dw = int((_agg['wins'] if hasattr(_agg, 'keys') else _agg[2]) or 0)
+                    cur.execute("SELECT end_equity FROM equity_log WHERE owner=? AND date_str<? ORDER BY date_str DESC LIMIT 1", (_ro, _rd))
+                    _pr = cur.fetchone()
+                    _seq = float((_pr['end_equity'] if hasattr(_pr, 'keys') else _pr[0]) or 500000.0) if _pr else 500000.0
+                    cur.execute(
+                        "INSERT INTO equity_log (owner, date_str, start_equity, end_equity, daily_pnl, total_trades, win_trades) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner, date_str) DO UPDATE SET "
+                        "start_equity=excluded.start_equity, end_equity=excluded.end_equity, daily_pnl=excluded.daily_pnl, "
+                        "total_trades=excluded.total_trades, win_trades=excluded.win_trades",
+                        (_ro, _rd, _seq, _seq + _dpnl, _dpnl, _dn, _dw)
+                    )
+                except Exception:
+                    pass
             conn.commit()
 
         return jsonify({'status': 'success', 'saved': saved})
@@ -3400,6 +3428,79 @@ def api_simulation_live_orders():
     except Exception as e:
         logging.exception("API operation failed")
         return jsonify({"status": "error", "message": "İşlem sırasında hata oluştu"}), 500
+
+
+@app.route('/api/simulation/sync_audit', methods=['GET'])
+def api_simulation_sync_audit():
+    """Telegram AL/SAT bildirimleri ile Trade Log (trades) tablosu 1:1 senkronizasyon kaniti."""
+    try:
+        from services.trade_database import get_connection, SmartRow
+        target_date = request.args.get('date') or datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d")
+        req_owner = get_owner_key()
+        with get_connection() as conn:
+            conn.row_factory = SmartRow
+            c = conn.cursor()
+            effective_owner = req_owner
+            c.execute("SELECT COUNT(*) FROM trades WHERE owner=? AND date_str=?", (req_owner, target_date))
+            if int((c.fetchone() or [0])[0] or 0) == 0 and req_owner != 'local:nebioglur':
+                c.execute("SELECT COUNT(*) FROM trades WHERE owner='local:nebioglur' AND date_str=?", (target_date,))
+                if int((c.fetchone() or [0])[0] or 0) > 0:
+                    effective_owner = 'local:nebioglur'
+
+            c.execute(
+                "SELECT id, owner, date_str, symbol, entry_time, entry_price, shares, initial_stop, tp1_price, "
+                "exit_time, exit_price, pnl_val, realized_pnl, pnl_pct, exit_reason, tp1_hit "
+                "FROM trades WHERE owner=? AND date_str=? ORDER BY entry_time ASC",
+                (effective_owner, target_date)
+            )
+            trades = [dict(r) for r in c.fetchall()]
+
+            c.execute(
+                "SELECT event_key, status, updated_at, attempts, owner, date_str, symbol, action, entry_time, event_time, price, shares, pnl_val "
+                "FROM simulation_alerts WHERE date_str=? ORDER BY updated_at DESC",
+                (target_date,)
+            )
+            alerts = [dict(r) for r in c.fetchall()]
+
+            c.execute("SELECT start_equity, end_equity, daily_pnl, total_trades, win_trades FROM equity_log WHERE owner=? AND date_str=?", (effective_owner, target_date))
+            eq_row = c.fetchone()
+
+        by_sym = {t['symbol']: t for t in trades}
+        audit_rows = []
+        orphan_alerts = 0
+        for a in alerts:
+            sym = a.get('symbol')
+            tr = by_sym.get(sym)
+            matched = bool(tr)
+            lot_match = bool(tr and int(tr.get('shares') or 0) == int(a.get('shares') or tr.get('shares') or 0))
+            if a.get('status') == 'sent' and not matched:
+                orphan_alerts += 1
+            audit_rows.append({
+                **a,
+                "in_trade_log": matched,
+                "lot_match": lot_match,
+                "trade_id": tr.get('id') if tr else None
+            })
+
+        day_pnl = round(sum(float(t.get('pnl_val') or 0) for t in trades), 2)
+        return jsonify(sanitize_for_json({
+            "status": "success",
+            "date": target_date,
+            "requested_owner": req_owner,
+            "effective_owner": effective_owner,
+            "trades_count": len(trades),
+            "open_count": sum(1 for t in trades if not t.get('exit_time')),
+            "closed_count": sum(1 for t in trades if t.get('exit_time')),
+            "day_net_pnl": day_pnl,
+            "equity_log": dict(eq_row) if eq_row else None,
+            "orphan_telegram_alerts": orphan_alerts,
+            "synced_1_to_1": (orphan_alerts == 0),
+            "trades": trades,
+            "telegram_alerts": audit_rows,
+        }))
+    except Exception as e:
+        logging.exception("sync_audit error")
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 @app.route('/api/simulation/live_data', methods=['GET'])
 def api_simulation_live_data():

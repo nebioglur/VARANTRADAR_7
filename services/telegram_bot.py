@@ -965,8 +965,9 @@ def notify_sim_trade(symbol: str, action: str, price: float, pnl_pct: float = 0.
 
     logger.info("[TG-TRADE] Bildirim hazirlaniyor: %s %s %s @ %.2f", date_str, symbol, action, price)
 
-    # Otomatik DB senkronizasyonu: Telegram bildirimi giden her AL/SAT islemi
-    # aninda ve eksiksiz sekilde trades tablosunda garantiye alinir (hayalet [TP1] satiri uretmeden).
+    # Otomatik DB senkronizasyonu (FAIL-CLOSED):
+    # Trade Log (trades) kaydı veritabanında doğrulanmadan Telegram'a KESİNLİKLE AL/SAT mesajı atılmaz.
+    _db_verified_row = None
     try:
         _t_owner = trade.get('owner') or os.environ.get('ADMIN_OWNER', 'local:nebioglur')
         _raw_entry_t = str(trade.get('entry_time') or event_time).replace(' [TP1]', '').strip()
@@ -1052,10 +1053,46 @@ def notify_sim_trade(symbol: str, action: str, price: float, pnl_pct: float = 0.
                     int(trade.get('tp1_hit') or 0), int(trade.get('breakeven_moved') or 0), _t_rmult, _t_hold
                 ))
             _conn.commit()
+            _cur.execute(
+                "SELECT id, entry_price, shares, exit_time, exit_price, initial_stop, tp1_price "
+                "FROM trades WHERE owner = ? AND date_str = ? AND symbol = ? AND entry_time = ?",
+                (_t_owner, date_str, symbol, _t_entry_time)
+            )
+            _db_verified_row = _cur.fetchone()
+            _cur.execute(
+                "UPDATE simulation_alerts SET owner=?, date_str=?, symbol=?, action=?, entry_time=?, event_time=?, price=?, shares=?, pnl_val=? WHERE event_key=?",
+                (_t_owner, date_str, symbol, action, _t_entry_time, str(event_time), float(price), _t_shares, _t_pnl_val, event_key)
+            )
+            _conn.commit()
         finally:
             _conn.close()
     except Exception as _sync_exc:
-        logger.warning("[TG-SYNC] Trade DB sync hatasi: %s", _sync_exc)
+        logger.error("[TG-SYNC] Trade DB sync hatasi, Telegram bildirimi IPTAL edildi: %s", _sync_exc)
+        _db_verified_row = None
+
+    if not _db_verified_row or (_is_sell_event and not _db_verified_row.get('exit_time')):
+        try:
+            _conn_f = get_connection()
+            _conn_f.execute("UPDATE simulation_alerts SET status='failed', updated_at=? WHERE event_key=?", (datetime.now(timezone.utc).isoformat(), event_key))
+            _conn_f.commit()
+            _conn_f.close()
+        except Exception:
+            pass
+        logger.error("[TG-GUARD] %s %s DB kaydi dogrulanamadigi icin Telegram gonderilmedi!", symbol, action)
+        return False
+
+    # DB'de kilitlenen gercek degerleri Telegram metniyle %100 esitle
+    try:
+        if "AL" in action:
+            price = float(_db_verified_row['entry_price'] or price)
+            trade['entry_price'] = price
+            trade['shares'] = int(_db_verified_row['shares'] or trade.get('shares') or 0)
+            if _db_verified_row.get('initial_stop'):
+                trade['stop_price'] = float(_db_verified_row['initial_stop'])
+            if _db_verified_row.get('tp1_price'):
+                trade['tp1_price'] = float(_db_verified_row['tp1_price'])
+    except Exception:
+        pass
 
     trade_score = trade.get("entry_score", trade.get("score", 0))
 

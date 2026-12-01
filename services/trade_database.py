@@ -32,7 +32,7 @@ def get_connection():
     if IS_PG:
         return pg_store.connect()
     os.makedirs(os.path.join(BASE_DIR, "data"), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = SmartRow
     return conn
 
@@ -243,6 +243,19 @@ def init_db():
             attempts INTEGER NOT NULL DEFAULT 0
         )
     """)
+    for col_name, col_def in [
+        ('owner', 'TEXT'),
+        ('date_str', 'TEXT'),
+        ('symbol', 'TEXT'),
+        ('action', 'TEXT'),
+        ('entry_time', 'TEXT'),
+        ('event_time', 'TEXT'),
+        ('price', 'REAL'),
+        ('shares', 'INTEGER'),
+        ('pnl_val', 'REAL'),
+    ]:
+        if col_name not in _table_columns(cursor, 'simulation_alerts'):
+            cursor.execute(f"ALTER TABLE simulation_alerts ADD COLUMN {col_name} {col_def}")
 
     conn.commit()
     conn.close()

@@ -1943,6 +1943,15 @@ class SimulationEngine:
         Stop-loss (Zarar Kes) veya Kâr Al seviyelerine ulaşıldığında pozisyonu
         anında kapatır, veritabanına işler ve Telegram bildirimini iletir.
         """
+        lock = self._lock_for(self.owner)
+        if not lock.acquire(timeout=15):
+            return []
+        try:
+            return self._evaluate_live_positions_inner(live_stats=live_stats)
+        finally:
+            lock.release()
+
+    def _evaluate_live_positions_inner(self, live_stats: dict = None):
         xu100_chg = 0.0
         if not live_stats:
             try:
