@@ -2902,8 +2902,10 @@ def api_system_push_trades():
                             owner, date_str, symbol, entry_time, entry_price, 
                             exit_time, exit_price, shares, pnl_val, realized_pnl, 
                             pnl_pct, exit_reason, strategy_name, entry_score, 
-                            entry_checks, atr_value, risk_amount, market_regime
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            entry_checks, atr_value, risk_amount, market_regime,
+                            xu100_at_entry, vwap_at_entry, initial_stop, mfe_pct, mae_pct,
+                            tp1_price, tp1_hit, breakeven_moved, r_multiple, hold_minutes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(owner, date_str, symbol, entry_time) DO UPDATE SET
                             exit_time = excluded.exit_time,
                             exit_price = excluded.exit_price,
@@ -2917,7 +2919,17 @@ def api_system_push_trades():
                             entry_checks = excluded.entry_checks,
                             atr_value = excluded.atr_value,
                             risk_amount = excluded.risk_amount,
-                            market_regime = excluded.market_regime
+                            market_regime = excluded.market_regime,
+                            xu100_at_entry = COALESCE(excluded.xu100_at_entry, trades.xu100_at_entry),
+                            vwap_at_entry = COALESCE(excluded.vwap_at_entry, trades.vwap_at_entry),
+                            initial_stop = COALESCE(excluded.initial_stop, trades.initial_stop),
+                            mfe_pct = COALESCE(excluded.mfe_pct, trades.mfe_pct),
+                            mae_pct = COALESCE(excluded.mae_pct, trades.mae_pct),
+                            tp1_price = COALESCE(excluded.tp1_price, trades.tp1_price),
+                            tp1_hit = COALESCE(excluded.tp1_hit, trades.tp1_hit),
+                            breakeven_moved = COALESCE(excluded.breakeven_moved, trades.breakeven_moved),
+                            r_multiple = COALESCE(excluded.r_multiple, trades.r_multiple),
+                            hold_minutes = COALESCE(excluded.hold_minutes, trades.hold_minutes)
                     """, (
                         o_key,
                         d_str,
@@ -2936,7 +2948,17 @@ def api_system_push_trades():
                         t.get('entry_checks') if isinstance(t.get('entry_checks'), str) else json.dumps(t.get('entry_checks') or {}, ensure_ascii=False),
                         float(t.get('atr_value') or 0),
                         float(t.get('risk_amount') or 0),
-                        t.get('market_regime')
+                        t.get('market_regime'),
+                        t.get('xu100_at_entry'),
+                        t.get('vwap_at_entry'),
+                        t.get('initial_stop'),
+                        float(t.get('mfe_pct') or 0),
+                        float(t.get('mae_pct') or 0),
+                        t.get('tp1_price'),
+                        int(t.get('tp1_hit') or 0),
+                        int(t.get('breakeven_moved') or 0),
+                        float(t.get('r_multiple') or 0),
+                        int(t.get('hold_minutes') or 0)
                     ))
                 saved += 1
             conn.commit()
@@ -3112,12 +3134,37 @@ def api_system_git_pull():
         return jsonify({"status": "error", "message": "Yetkisiz erişim. Geçerli bir 'token' parametresi gerekli."}), 403
 
     results = []
+    # Canlı veritabanı dosyalarını deploy (git reset --hard) sırasındaki silme/ezme riskinden koru
+    import shutil, tempfile, glob as _glob
+    _db_backup_dir = tempfile.mkdtemp(prefix="vr_db_bak_")
+    _backed_up = []
+    try:
+        for _pat in ["data/*.db*", "data/*.sqlite*"]:
+            for _src in _glob.glob(_pat):
+                if os.path.isfile(_src):
+                    _dst = os.path.join(_db_backup_dir, os.path.basename(_src))
+                    shutil.copy2(_src, _dst)
+                    _backed_up.append((_src, _dst))
+    except Exception as _bak_err:
+        results.append({"step": "db_backup", "error": str(_bak_err)})
+
     try:
         p1 = subprocess.run(["git", "fetch", "origin", "main"], capture_output=True, text=True, timeout=40)
         results.append({"step": "fetch", "code": p1.returncode, "out": p1.stdout.strip(), "err": p1.stderr.strip()})
         
         p2 = subprocess.run(["git", "reset", "--hard", "origin/main"], capture_output=True, text=True, timeout=40)
         results.append({"step": "reset", "code": p2.returncode, "out": p2.stdout.strip(), "err": p2.stderr.strip()})
+
+        # Canlı SQLite veritabanlarını git reset sonrası birebir geri yükle
+        try:
+            os.makedirs("data", exist_ok=True)
+            for _orig, _bak in _backed_up:
+                if os.path.exists(_bak):
+                    shutil.copy2(_bak, _orig)
+            shutil.rmtree(_db_backup_dir, ignore_errors=True)
+            results.append({"step": "db_restore", "count": len(_backed_up)})
+        except Exception as _rst_err:
+            results.append({"step": "db_restore", "error": str(_rst_err)})
         
         p3 = subprocess.run(["git", "log", "-1", "--oneline"], capture_output=True, text=True, timeout=10)
         last_commit = p3.stdout.strip()
