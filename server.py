@@ -5327,19 +5327,26 @@ def _v8_a_class_gate(row: dict, sym: str, data: dict):
     except (TypeError, ValueError):
         chg = 0.0
     if chg >= 9.2:
-        b_sc = float(row.get("breakout_score") or 0)
-        f_rk = float(row.get("fakeout_risk") or 0)
-        if not (b_sc >= 50 and f_rk <= 40):
-            reasons.append(f"Hisse tavana kilitli/çok yakın (+{chg:+.1f}%; tavan riski)")
+        reasons.append(f"Hisse tavana kilitli (+%{chg:.1f}); tavandan giriş yapılmaz")
+    elif chg >= 7.0:
+        reasons.append(f"Hisse tavan bölgesinde (+%{chg:.1f} >= +%7.0); giriş penceresi geçti")
     elif chg < -2.5:
         reasons.append(f"Hisse belirgin ekside ({chg:+.1f}%)")
+
+    price_val = float(row.get("price") or data.get("Price") or data.get("Daily_Close") or 0)
+    if 0 < price_val < 8.0:
+        reasons.append(f"Sığ fiyat seviyesi (₺{price_val:.2f} < ₺8.00)")
+
+    money_vol = float(data.get("Money_Volume") or (price_val * float(data.get("Volume") or 0)) or 0)
+    if money_vol > 0 and money_vol < 40_000_000:
+        reasons.append(f"Yetersiz likidite ({money_vol/1e6:.1f}M TL < 40M TL)")
 
     try:
         vol = float(data.get("Vol_Multiplier") or data.get("Volume_Ratio") or _stats_rel_vol(data) or 0)
     except (TypeError, ValueError):
         vol = 0.0
-    if vol < 0.8:
-        reasons.append(f"Hacim ortalamanın altında ({vol:.1f}x; en az 0.8x gerekli)")
+    if vol < 1.10:
+        reasons.append(f"Hacim hızı yetersiz ({vol:.1f}x; en az 1.10x gerekli)")
 
     intra = data.get("intraday_strength") or {}
     flow = str(intra.get("hourly_flow") or "").strip().casefold()
@@ -5519,7 +5526,10 @@ def get_v8_breakout_data():
             price = _v8_live_price(data)
             change = float(data.get("Change_Pct") or 0)
             rel_vol = _stats_rel_vol(data)
+            mv = float(data.get("Money_Volume") or (price * float(data.get("Volume") or 0)) or 0)
             fallback_score = max(35.0, min(65.0, 48.0 + change * 2.0 + (rel_vol - 1.0) * 5.0))
+            if price < 8.0 or mv < 40_000_000:
+                fallback_score = min(40.0, fallback_score)
             breakout_list.append({
                 "symbol": sym,
                 "price": price,
@@ -5537,10 +5547,32 @@ def get_v8_breakout_data():
                 "momentum_speed": "NORMAL",
             })
 
+    # Tavana kilitli veya tavan bölgesine (+%7.0+) aşırı uzamış hisseler ASLA Giriş Onaylı (ENTER) sayılmaz;
+    # yalnızca pozisyon alınabilecek sağlıklı (+%0.8 - +%7.0) kırılımlar öne çıkar.
+    for row in breakout_list:
+        try:
+            chg = float(row.get("change_pct") or row.get("intraday_change_pct") or 0)
+        except (TypeError, ValueError):
+            chg = 0.0
+        if chg >= 9.2:
+            row["entry_status"] = "NO_ENTRY"
+            row["ceiling_locked"] = True
+            row["ceiling_risk"] = True
+            row["entry_reasons"] = [
+                f"⛔ TAVAN KİLİTLİ (+%{chg:.1f}): Alım penceresi kapandı, tavandan giriş önerilmez"
+            ] + [r for r in (row.get("entry_reasons") or []) if "TAVAN" not in r.upper()]
+        elif chg >= 7.0:
+            row["entry_status"] = "NO_ENTRY"
+            row["ceiling_risk"] = True
+            row["entry_reasons"] = [
+                f"⚠️ TAVAN BÖLGESİNDE (+%{chg:.1f}): %7 üzeri kovalamaya kapalı, erken kırılım kaçırıldı"
+            ] + [r for r in (row.get("entry_reasons") or []) if "TAVAN" not in r.upper()]
+
     breakout_list = sorted(
         breakout_list,
         key=lambda x: (
             x.get("entry_status") == "ENTER",
+            not bool(x.get("ceiling_locked") or x.get("ceiling_risk")),
             x.get("breakout_score", 0) - x.get("fakeout_risk", 0),
         ),
         reverse=True,
@@ -5570,27 +5602,6 @@ def get_v8_breakout_data():
             r["entry_status"] = "WAIT_CONFIRMATION"
             r["defense_mode"] = False
             r["entry_reasons"] = ["[SAVUNMA] Ayı gününde en fazla 1 savunma işlemi açılır; bu aday limite takıldı"] + list(r.get("entry_reasons") or [])
-
-    for row in breakout_list:
-        try:
-            chg = float(row.get("change_pct") or row.get("intraday_change_pct") or 0)
-        except (TypeError, ValueError):
-            chg = 0.0
-        b_sc = float(row.get("breakout_score") or 0)
-        f_rk = float(row.get("fakeout_risk") or 0)
-        if chg >= 9.2:
-            if b_sc >= 50 and f_rk <= 40:
-                row["entry_status"] = "ENTER"
-                row["ceiling_locked"] = True
-                row["entry_reasons"] = [
-                    f"🚀 TAVAN KİLİTLİ (+%{chg:.1f}): Güçlü V8 kırılımı tavana ulaştı"
-                ] + [r for r in (row.get("entry_reasons") or []) if "TAVAN RİSKİ" not in r]
-            else:
-                row["entry_status"] = "NO_ENTRY"
-                row["ceiling_risk"] = True
-                row["entry_reasons"] = [
-                    f"[TAVAN RİSKİ] +{chg:.1f} ile kovalama bölgesinde; kırılım gücü yetersiz"
-                ] + list(row.get("entry_reasons") or [])
 
     return breakout_list
 
@@ -5717,6 +5728,7 @@ def api_v8_radar_breakout():
     # Never serve old v8_breakout_cache.json as the primary response.
     # The UI receives the exact deterministic output of get_v8_breakout_data().
     breakout_list = get_v8_breakout_data()
+    _al_cands = []
     try:
         _al_cands = [x for x in breakout_list if (x.get("entry_status") or "").upper() == "ENTER"]
         if _al_cands:
@@ -5742,7 +5754,7 @@ def api_v8_radar_breakout():
     total_stats = GLOBAL_DASHBOARD_CACHE.get("all_symbols_stats", {})
     total_symbols = len(total_stats) if total_stats else len(breakout_list)
     al_count = len(_al_cands)
-    avoid_count = sum(1 for sym, s in total_stats.items() if isinstance(s, dict) and (float(s.get("Change_Pct") or 0) < -1.5 or (s.get("v8_breakout") or {}).get("fakeout_risk", 0) > 60))
+    avoid_count = sum(1 for sym, s in total_stats.items() if isinstance(s, dict) and (float(s.get("Change_Pct") or 0) < -1.5 or float(s.get("Change_Pct") or 0) >= 7.0 or (s.get("v8_breakout") or {}).get("fakeout_risk", 0) > 60))
     wait_count = max(0, total_symbols - al_count - avoid_count)
 
     summary = {

@@ -261,6 +261,112 @@ class TradingViewBulkProvider(BaseDataProvider):
                     if macd > macd_sig: score += 5.0
                     score = round(max(10.0, min(99.0, score)), 1)
 
+                    # V8 Kırılım & Keşif Analizi (Tavan kilitli hisseler ASLA giriş onaylı sayılmaz)
+                    upper_wick = max(0.0, d_high - max(d_open, price))
+                    upper_wick_ratio = (upper_wick / rng) if rng > 0.0001 else 0.0
+                    atr_pct = round((atr / price) * 100.0, 2) if price > 0 else 2.0
+                    avg_turnover_tl = avg_vol_10d * price
+                    is_liquid_v8 = (price >= 8.0) and (money_vol >= 40_000_000 or avg_turnover_tl >= 60_000_000)
+                    is_ceiling_zone = (change_pct >= 7.0) or (dist_to_ceiling <= 2.8)
+                    is_trend_v8 = (ema50 > 0 and price >= ema50 * 0.995) and (ema20 <= 0 or price >= ema20 * 0.992)
+                    is_high1m_break = (high_1m > 0 and price >= high_1m * 0.985)
+                    is_bb_break = (bb_up > 0 and price >= bb_up * 0.990)
+                    is_ema10_mom = (ema10 > 0 and price > ema10 and vol_pace >= 1.35 and change_pct >= 1.5)
+                    has_breakout_trigger = is_trend_v8 and (is_high1m_break or is_bb_break or is_ema10_mom)
+
+                    b_reasons = []
+                    b_score = 0.0
+                    f_risk = 0.0
+                    if is_high1m_break:
+                        b_score += 25.0
+                        b_reasons.append("1 aylık direnç kırılımı")
+                    if is_bb_break:
+                        b_score += 15.0
+                        b_reasons.append("Bollinger üst bandı aşıldı")
+                    if vol_pace >= 2.0:
+                        b_score += 25.0
+                        b_reasons.append(f"Güçlü seans hacim hızı ({vol_pace:.1f}x)")
+                    elif vol_pace >= 1.25:
+                        b_score += 15.0
+                        b_reasons.append(f"Artan hacim temposu ({vol_pace:.1f}x)")
+                    elif vol_pace >= 1.10 and money_vol >= 150_000_000 and upper_wick_ratio <= 0.15:
+                        b_score += 12.0
+                        b_reasons.append(f"Kurumsal likit hacim akışı ({vol_pace:.1f}x · {money_vol/1e6:.0f}M TL)")
+                    if ema50 > 0 and price > ema50 and (ema200 <= 0 or price > ema200):
+                        b_score += 15.0
+                    if pos_pct >= 75.0:
+                        b_score += 15.0
+                    elif pos_pct >= 60.0:
+                        b_score += 8.0
+                    if 48.0 <= rsi <= 72.0:
+                        b_score += 15.0
+                    elif rsi > 72.0:
+                        b_score += 5.0
+                    if macd > macd_sig:
+                        b_score += 5.0
+
+                    mega_liquid_clean = (money_vol >= 150_000_000 and vol_pace >= 1.10 and upper_wick_ratio <= 0.15)
+                    if vol_pace < 1.10 or (vol_pace < 1.25 and not mega_liquid_clean):
+                        f_risk += 35.0
+                        b_reasons.append("Hacim teyidi zayıf")
+                    if upper_wick_ratio > 0.26:
+                        f_risk += 35.0
+                        b_reasons.append(f"Üst fitil satıcı baskısı (%{upper_wick_ratio*100:.0f})")
+                    if dist_to_vwap > 3.5 or dist_to_vwap < -0.3:
+                        f_risk += 25.0
+                        b_reasons.append(f"VWAP mesafesi uygun değil (%{dist_to_vwap:+.1f})")
+                    if change_pct >= 6.5:
+                        f_risk += 15.0
+                    if not is_liquid_v8:
+                        f_risk += 30.0
+
+                    b_score = round(min(100.0, b_score), 1)
+                    f_risk = round(min(100.0, f_risk), 1)
+
+                    is_actionable_bo = (
+                        is_liquid_v8
+                        and (0.8 <= change_pct < 7.0)
+                        and has_breakout_trigger
+                        and (vol_pace >= 1.25 or mega_liquid_clean)
+                        and (-0.2 <= dist_to_vwap <= 3.5)
+                        and upper_wick_ratio <= 0.28
+                        and pos_pct >= 65.0
+                    )
+                    bo_status = "CONFIRMED_BREAKOUT" if (is_actionable_bo and b_score >= 60.0 and f_risk <= 32.0 and 45.0 <= rsi <= 76.0) else (
+                        "CEILING_LOCKED" if is_ceiling_zone else ("WEAK_BREAKOUT" if has_breakout_trigger else "NO_BREAKOUT")
+                    )
+
+                    v8_breakout_obj = {
+                        "symbol": sym_with_is,
+                        "is_breakout": bool(is_actionable_bo),
+                        "status": bo_status,
+                        "breakout_score": b_score,
+                        "fakeout_risk": f_risk,
+                        "ceiling_risk": bool(is_ceiling_zone),
+                        "ceiling_locked": bool(change_pct >= 9.2),
+                        "reasons": b_reasons if b_reasons else ["Teknik kırılım kriterleri izleniyor"],
+                        "metrics": {
+                            "rsi": round(rsi, 2),
+                            "atr_pct": atr_pct,
+                            "relative_volume": vol_pace,
+                            "upper_wick_ratio": round(upper_wick_ratio, 3),
+                            "dist_vwap_pct": round(dist_to_vwap, 2),
+                            "ema20": round(ema20, 2),
+                            "ema50": round(ema50, 2),
+                            "high_1m": round(high_1m, 2),
+                        }
+                    }
+
+                    disc_state = "WATCH"
+                    disc_reasons = []
+                    if is_liquid_v8 and 0.0 <= change_pct < 7.0 and is_trend_v8:
+                        if high_1m > 0 and price >= high_1m * 0.95 and vol_pace >= 1.1:
+                            disc_state = "READY"
+                            disc_reasons.append("1 aylık dirence çok yakın sıkışma + hacim artışı")
+                        elif vol_pace >= 1.15 and price > vwap * 0.995:
+                            disc_state = "PREPARING"
+                            disc_reasons.append("VWAP üstü yükselen hacimle kırılım hazırlığı")
+
                     stats_dict[sym_with_is] = {
                         "Symbol": sym_with_is,
                         "Price": round(price, 2),
@@ -296,6 +402,13 @@ class TradingViewBulkProvider(BaseDataProvider):
                         "time": time_str,
                         "last_updated": time_str,
                         "bar_time": time_str,
+                        "v8_breakout": v8_breakout_obj,
+                        "v8_discovery": {
+                            "state": disc_state,
+                            "preparation_score": (b_score if disc_state != "WATCH" else round(score * 0.65, 1)) if (is_liquid_v8 and not is_ceiling_zone) else 35.0,
+                            "reasons": disc_reasons or ["Kırılım bekleniyor; hazırlık sinyali izleniyor."],
+                            "metrics": {"relative_volume": vol_pace, "rsi": round(rsi, 2)},
+                        },
                         "Indicators": {
                             "RSI_14": round(rsi, 2),
                             "MACD": round(macd, 2),
@@ -412,7 +525,7 @@ class TradingViewBulkProvider(BaseDataProvider):
         # 3. Fitil tuzağı olmamalı (üst fitil <= %28, zirveden çekilme <= %2.0, pos_pct >= %70)
         tavan_adaylari = sorted(
             [x for x in clean_items if (
-                2.0 <= x.get("Change_Pct", 0) < 9.9 and
+                2.0 <= x.get("Change_Pct", 0) < 7.5 and
                 x.get("Vol_Multiplier", 0) >= 1.15 and
                 x.get("Price", 0) >= 8.0 and
                 (x.get("Money_Volume", 0) >= 75_000_000 or (x.get("Vol_SMA10", 0) * x.get("Price", 0)) >= 100_000_000) and
@@ -432,9 +545,15 @@ class TradingViewBulkProvider(BaseDataProvider):
             key=lambda x: x.get("Score", 0), reverse=True
         )[:20]
 
-        # Endeks Makro Şalteri:
+        # Endeks Makro Şalteri + V8 Piyasa Rejimi:
         index_guard_active = bool(xu100_chg is not None and xu100_chg < -0.30)
         index_status_desc = "SATIŞ BASKISI (ENDEKS ŞALTERİ AKTİF)" if index_guard_active else ("GÜÇLÜ BOĞA" if (xu100_chg or 0) > 0.5 else "DENGELİ")
+        v8_regime = None
+        try:
+            from v8_engine.regime import V8RegimeEngine
+            v8_regime = V8RegimeEngine()._calculate_from_market_stats(all_stats=stats, xu100_val=xu100_chg)
+        except Exception:
+            v8_regime = None
 
         return {
             "cache_date": today_str,
@@ -443,6 +562,7 @@ class TradingViewBulkProvider(BaseDataProvider):
             "price_updated_at": time.time(),
             "cache_timestamp": time.time(),
             "xu100_change": xu100_chg or 0.0,
+            "v8_market_regime": v8_regime,
             "index_guard_active": index_guard_active,
             "index_status": index_status_desc,
             "all_symbols_stats": stats,
