@@ -313,47 +313,119 @@ except Exception as e_tg_init:
 
 BACKGROUND_ERROR = "No Error"
 
-def _sync_signals_and_run_simulation(date_str: str, data: dict):
-    """TradingView verisinden tavan ve ivmelenme adaylarini toparlayip
-    signals tablosuna yazar ve SimulationEngine'i calistirir."""
+_LAST_SIM_AUTO_SYNC_TS = 0.0
+
+def _sync_signals_and_run_simulation(date_str: str, data: dict, owner: str = "local:nebioglur"):
+    """TradingView verisi + V8 ENTER + yüksek skorlu momentum hisselerinden adayları toparlayıp
+    signals ve live_synth barlarını yazar, ardından SimulationEngine'i çalıştırır."""
+    global _LAST_SIM_AUTO_SYNC_TS
+    try:
+        from zoneinfo import ZoneInfo
+        _now_ist = datetime.now(ZoneInfo("Europe/Istanbul"))
+    except Exception:
+        _now_ist = datetime.now()
     try:
         from services.market_data import MarketDataManager
         from services.simulation_engine import SimulationEngine
+
+        stats = data.get("all_symbols_stats", {}) or {}
+        _curr_bar_time = f"{_now_ist.hour:02d}:{(_now_ist.minute // 5) * 5:02d}"
+        _is_morning = (_now_ist.hour < 10 or (_now_ist.hour == 10 and _now_ist.minute <= 20))
         all_cands = []
         seen = set()
-        
+
         # 1. Tavan adaylari (Phase 1 - 10:15)
-        for cand in data.get("tavan_adaylari", []):
+        for cand in (data.get("tavan_adaylari", []) or []):
             sym = cand.get("symbol") or cand.get("Symbol")
             if sym and sym not in seen:
-                c = dict(cand)
-                c["symbol"] = sym
-                c["morning_phase"] = "Phase 1 (10:15)"
-                c["discovery_time"] = "10:15"
-                all_cands.append(c)
+                norm = _normalize_sim_candidate(cand) if "_normalize_sim_candidate" in globals() else dict(cand)
+                norm["symbol"] = sym
+                norm.setdefault("morning_phase", "Phase 1 (10:15)")
+                norm.setdefault("discovery_time", "10:15")
+                all_cands.append(norm)
                 seen.add(sym)
-                
-        # 2. Fırsatlar ve İvmelenen hisseler (Kademeli saatler: 10:20 - 14:15)
-        stag_times = ["10:20", "10:35", "10:50", "11:15", "11:30", "11:45", "13:30", "14:15"]
-        for idx, opp in enumerate(data.get("opportunities", [])):
+
+        # 2. V8 Giris Onayli (ENTER) kirilimlar
+        try:
+            if _now_ist.hour < 17 and "get_v8_breakout_data" in globals():
+                v8_al_cands = [x for x in (get_v8_breakout_data() or []) if (x.get("entry_status") or "").upper() == "ENTER"]
+                for vc in reversed(v8_al_cands):
+                    vsym = vc.get("symbol")
+                    if vsym and vsym not in seen:
+                        vp = float(vc.get("price") or vc.get("Daily_Close") or 0.0)
+                        vc_time = "10:15" if _is_morning else _curr_bar_time
+                        if vc.get("scan_timestamp"):
+                            try:
+                                vc_dt = datetime.fromtimestamp(float(vc["scan_timestamp"]), _now_ist.tzinfo)
+                                if vc_dt.strftime("%Y-%m-%d") == date_str:
+                                    vc_time = vc_dt.strftime("%H:%M")
+                            except Exception:
+                                pass
+                        elif vc.get("time") or vc.get("Time") or vc.get("discovery_time"):
+                            vc_time = str(vc.get("time") or vc.get("Time") or vc.get("discovery_time"))[:5]
+                        vc_cand = dict(vc)
+                        vc_cand["discovery_time"] = vc_time
+                        phase_label = f"V8 Kırılım ({vc_time})" if vc_time != "10:15" else "Phase 1 (10:15)"
+                        all_cands.insert(0, {
+                            "symbol": vsym,
+                            "score": float(vc.get("breakout_score") or 99.0),
+                            "morning_price": vp,
+                            "ceiling_target": float(vc.get("target1") or (vp * 1.05)),
+                            "morning_phase": phase_label,
+                            "discovery_time": vc_time,
+                            "metadata": json.dumps(vc_cand, ensure_ascii=False)
+                        })
+                        seen.add(vsym)
+        except Exception as _e_v8:
+            print(f"[AUTO-SYNC V8 ERROR] {_e_v8}")
+
+        # 3. Firsatlar (opportunities_1h + opportunities, ham skor >= 90)
+        for opp in ((data.get("opportunities_1h", []) or []) + (data.get("opportunities", []) or [])):
             sym = opp.get("symbol") or opp.get("Symbol")
             if sym and sym not in seen:
-                c = dict(opp)
-                c["symbol"] = sym
-                at = stag_times[idx % len(stag_times)]
-                c["morning_phase"] = f"İvmelenme ({at})"
-                c["discovery_time"] = at
-                all_cands.append(c)
+                norm = _normalize_sim_candidate(opp) if "_normalize_sim_candidate" in globals() else dict(opp)
+                if float(norm.get("score") or norm.get("Score") or 0.0) < 90.0:
+                    continue
+                norm["symbol"] = sym
+                disc_t = norm.get("discovery_time") or ("10:15" if _is_morning else _curr_bar_time)
+                norm["discovery_time"] = disc_t
+                norm.setdefault("morning_phase", f"Intraday ({disc_t})")
+                all_cands.append(norm)
                 seen.add(sym)
-                
+
+        # 4. Tum piyasadan yuksek skorlu & hacimli momentum liderleri (Skor >= 90, Vol_Pace >= 1.15x)
+        for sym, st in stats.items():
+            if not isinstance(st, dict) or sym in seen:
+                continue
+            try:
+                p = float(st.get("Price") or st.get("Daily_Close") or 0)
+                ch = float(st.get("Change_Pct") or 0)
+                v = float(st.get("Vol_Multiplier") or st.get("Volume_Ratio") or 0)
+                sc = float(st.get("Score") or 0.0)
+                if p >= 8.0 and 0.5 <= ch < 5.5 and v >= 1.15 and sc >= 90.0:
+                    cand = dict(st)
+                    cand["symbol"] = sym
+                    cand["score"] = sc
+                    cand["morning_price"] = p
+                    disc_t = "10:15" if _is_morning else _curr_bar_time
+                    cand["discovery_time"] = disc_t
+                    cand["morning_phase"] = f"Momentum ({disc_t})"
+                    all_cands.append(cand)
+                    seen.add(sym)
+            except Exception:
+                continue
+
         if all_cands:
             MarketDataManager.record_signals(date_str, all_cands)
             print(f"[AUTO-SYNC] {len(all_cands)} aday sinyal olarak signals tablosuna yazildi.")
-            
-        # Simülasyonu çalıştır (500.000 TL bütçe)
-        sim = SimulationEngine(daily_budget=500000.0, owner="local:nebioglur")
+
+        if stats:
+            MarketDataManager.record_live_bar_snapshot(date_str, stats, extra_symbols=[c["symbol"] for c in all_cands])
+
+        sim = SimulationEngine(daily_budget=500000.0, owner=owner or "local:nebioglur")
         sim.run_daily_simulation(date_str)
-        sim.evaluate_live_positions(data.get("all_symbols_stats", {}))
+        sim.evaluate_live_positions(stats)
+        _LAST_SIM_AUTO_SYNC_TS = time.time()
         print(f"[AUTO-SYNC] {date_str} simülasyonu başarıyla tamamlandı.")
         return True
     except Exception as e_sync:
@@ -2434,9 +2506,13 @@ def api_cron_sync_to_pa():
         except Exception:
             pass
 
-        # ULTRA-GÜVENLİ VERİ GÜVENCESİ: Eğer cache boşsa veya 50'den az hisse varsa,
-        # anında TradingView Bulk Scanner ile tüm 600+ BIST hissesini 2.5 saniyede çek!
-        if not dash_data or len(dash_data.get('all_symbols_stats', {})) < 50:
+        # ULTRA-GÜVENLİ VERİ GÜVENCESİ: Cache boş, <50 hisse, bayat (>180s) veya Score/Vol_Pace eksikse
+        # TradingView Bulk Scanner ile tüm 600+ BIST hissesini anında tazele!
+        _stats_chk = dash_data.get('all_symbols_stats', {}) if isinstance(dash_data, dict) else {}
+        _sample_st = next((v for v in _stats_chk.values() if isinstance(v, dict)), {})
+        _cache_age = time.time() - float((dash_data or {}).get('price_updated_at') or 0)
+        _needs_tv = (not dash_data or len(_stats_chk) < 50 or _cache_age > 180 or 'Vol_Pace' not in _sample_st or _sample_st.get('Score') is None)
+        if _needs_tv:
             try:
                 from data.providers.tradingview_provider import TradingViewBulkProvider
                 tv = TradingViewBulkProvider()
@@ -2565,13 +2641,18 @@ def api_system_push_market_data():
             except Exception as e_ib:
                 print(f"[PUSH DATA] store_intraday_bars hatası: {e_ib}")
 
-        # Her gelen canlı veri paketinden güncel 5m sentetik barı SQLite'a kaydet (Yahoo 429 kalkanı)
+        # Eksik Score/Vol_Pace içeren harici paket gelirse (örn. eski Verdent), TradingView ile zenginleştir
         if stats:
-            try:
-                from services.market_data import MarketDataManager
-                MarketDataManager.record_live_bar_snapshot(date_str, stats)
-            except Exception as e_synth:
-                print(f"[PUSH DATA] record_live_bar_snapshot hatası: {e_synth}")
+            _first_st = next((v for v in stats.values() if isinstance(v, dict)), {})
+            if 'Vol_Pace' not in _first_st or _first_st.get('Score') is None:
+                try:
+                    from data.providers.tradingview_provider import TradingViewBulkProvider
+                    _tv_patch = TradingViewBulkProvider().build_dashboard_data()
+                    if _tv_patch and len(_tv_patch.get('all_symbols_stats', {})) >= 50:
+                        dash_data = _tv_patch
+                        stats = dash_data.get('all_symbols_stats', {})
+                except Exception as _e_patch:
+                    print(f"[PUSH DATA] TradingView zenginleştirme hatası: {_e_patch}")
 
         # Harici koşucudan (bridge) gelen güncel işlemleri anında SQLite'a senkronize et
         incoming_trades = payload.get('incoming_trades') or payload.get('trades') or []
@@ -2713,8 +2794,8 @@ def api_system_push_market_data():
                 ch = float(st.get('Change_Pct') or 0)
                 v = float(st.get('Vol_Multiplier') or st.get('Volume_Ratio') or 0)
                 sc = float(st.get('Score') or 0.0)
-                # KATI TABAN: Fiyat >= 8 TL, Skor >= 90, Hacim >= 1.2x
-                if p >= 8.0 and 0.5 <= ch < 5.2 and v >= 1.2 and sc >= 90.0:
+                # KATI TABAN: Fiyat >= 8 TL, Skor >= 90, Hacim >= 1.15x
+                if p >= 8.0 and 0.5 <= ch < 5.5 and v >= 1.15 and sc >= 90.0:
                     cand = dict(st)
                     cand['symbol'] = sym
                     cand['score'] = sc
@@ -2726,12 +2807,23 @@ def api_system_push_market_data():
             except Exception:
                 continue
 
+        from services.market_data import MarketDataManager
         if incoming_trades:
+            if stats:
+                try:
+                    MarketDataManager.record_live_bar_snapshot(date_str, stats, extra_symbols=[c.get('symbol') for c in all_cands])
+                except Exception as e_synth:
+                    print(f"[PUSH DATA] record_live_bar_snapshot hatası: {e_synth}")
             sim_res = {'status': 'ok', 'source': 'bridge_trades', 'count': len(incoming_trades)}
         else:
-            from services.market_data import MarketDataManager
             if all_cands:
                 MarketDataManager.record_signals(date_str, all_cands)
+            if stats:
+                try:
+                    MarketDataManager.record_live_bar_snapshot(date_str, stats, extra_symbols=[c.get('symbol') for c in all_cands])
+                except Exception as e_synth:
+                    print(f"[PUSH DATA] record_live_bar_snapshot hatası: {e_synth}")
+            if all_cands and not incoming_bars:
                 try:
                     import threading
                     threading.Thread(target=MarketDataManager.fetch_and_store_intraday, args=(date_str,), kwargs={"period": "5d"}, daemon=True).start()
@@ -2743,6 +2835,7 @@ def api_system_push_market_data():
                 from services.simulation_engine import SimulationEngine
                 engine = SimulationEngine(owner=get_owner_key() or 'local:nebioglur')
                 engine.run_daily_simulation(date_str)
+                engine.evaluate_live_positions(stats)
                 sim_res = {'status': 'ok'}
             except Exception as e_sim:
                 sim_res = {'status': 'error', 'message': str(e_sim)}
@@ -2928,7 +3021,11 @@ def api_system_fast_scan():
         return jsonify({"status": "error", "message": "Unauthorized"}), 401
     global GLOBAL_DASHBOARD_CACHE
     from datetime import datetime
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    try:
+        from zoneinfo import ZoneInfo
+        today_str = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d")
+    except Exception:
+        today_str = datetime.now().strftime("%Y-%m-%d")
 
     # Kademe 1: Ultra Hızlı TradingView Bulk Provider (Sıfır Rate Limit, 2.5s)
     try:
@@ -3266,7 +3363,8 @@ def api_simulation_live_data():
         stats_len = len(GLOBAL_DASHBOARD_CACHE.get("all_symbols_stats", {})) if isinstance(GLOBAL_DASHBOARD_CACHE, dict) else 0
 
         now_ts = now_ist.timestamp()
-        is_cache_old = not cache_ts or (now_ts - float(cache_ts)) > 300
+        is_cache_old = not cache_ts or (now_ts - float(cache_ts)) > 180
+        tv_refreshed = False
         if (cache_dt != today_str or stats_len < 50 or is_cache_old) and 9 <= now_ist.hour <= 19:
             try:
                 from data.providers.tradingview_provider import TradingViewBulkProvider
@@ -3275,6 +3373,7 @@ def api_simulation_live_data():
                     GLOBAL_DASHBOARD_CACHE = fresh_tv
                     save_dashboard_cache(GLOBAL_DASHBOARD_CACHE)
                     cache_ts = GLOBAL_DASHBOARD_CACHE.get("price_updated_at")
+                    tv_refreshed = True
             except Exception as e_rf:
                 print(f"[LIVE DATA REFRESH ERROR] {e_rf}")
 
@@ -3287,13 +3386,17 @@ def api_simulation_live_data():
                 cache_time_str = now_ist.strftime("%H:%M")
 
         owner = get_owner_key()
-        # Açık pozisyonları canlı TradingView fiyatlarıyla değerlendir ve stop/kâr al tetikle
-        try:
-            from services.simulation_engine import SimulationEngine
-            sim_monitor = SimulationEngine(daily_budget=500000.0, owner=owner)
-            sim_monitor.evaluate_live_positions(dash_stats)
-        except Exception as e_ev:
-            print(f"[LIVE POSITION EVAL ERROR] {e_ev}")
+        # Otonom arka plan döngüsü: PA canlı veriyi yenilediğinde veya 120s cooldown dolduğunda simülasyonu çalıştır
+        if (tv_refreshed or (time.time() - float(_LAST_SIM_AUTO_SYNC_TS)) > 120) and 10 <= now_ist.hour <= 17 and dash_stats:
+            _sync_signals_and_run_simulation(today_str, GLOBAL_DASHBOARD_CACHE, owner=owner)
+        else:
+            # Açık pozisyonları canlı TradingView fiyatlarıyla değerlendir ve stop/kâr al tetikle
+            try:
+                from services.simulation_engine import SimulationEngine
+                sim_monitor = SimulationEngine(daily_budget=500000.0, owner=owner)
+                sim_monitor.evaluate_live_positions(dash_stats)
+            except Exception as e_ev:
+                print(f"[LIVE POSITION EVAL ERROR] {e_ev}")
 
         with get_connection() as conn:
             conn.row_factory = SmartRow

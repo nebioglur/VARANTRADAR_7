@@ -62,7 +62,11 @@ class TradingViewBulkProvider(BaseDataProvider):
         "BB.basis",                 # 20: Bollinger Orta Bant
         "Stoch.K",                  # 21: Stokastik %K
         "Stoch.D",                  # 22: Stokastik %D
-        "VWAP"                      # 23: Hacim Ağırlıklı Ortalama Fiyat (Kurumsal Çapa)
+        "VWAP",                     # 23: Hacim Ağırlıklı Ortalama Fiyat (Kurumsal Çapa)
+        "High.1M",                  # 24: 1 Aylık En Yüksek (Kırılım Referansı)
+        "EMA10",                    # 25: 10 Günlük EMA
+        "EMA20",                    # 26: 20 Günlük EMA
+        "Perf.W"                    # 27: Haftalık Performans %
     ]
 
     def __init__(self):
@@ -214,7 +218,21 @@ class TradingViewBulkProvider(BaseDataProvider):
                     vwap = float(vals[23]) if len(vals) > 23 and vals[23] is not None and float(vals[23]) > 0 else (money_vol / volume if volume > 0 else price)
                     dist_to_vwap = round(((price - vwap) / vwap) * 100.0, 2) if vwap > 0 else 0.0
 
-                    vol_mult = round(volume / avg_vol_10d, 2) if avg_vol_10d > 0 else 1.0
+                    high_1m = float(vals[24]) if len(vals) > 24 and vals[24] is not None else 0.0
+                    ema10 = float(vals[25]) if len(vals) > 25 and vals[25] is not None else 0.0
+                    ema20 = float(vals[26]) if len(vals) > 26 and vals[26] is not None else 0.0
+                    perf_w = float(vals[27]) if len(vals) > 27 and vals[27] is not None else 0.0
+
+                    # Gün İçi Zaman Normalize Hacim Çarpanı (Sabah/Öğlen saatlerinde tam gün ortalamasına
+                    # bölünmeden kaynaklanan yapay düşük Vol_Multiplier hatasını önler)
+                    vol_mult_raw = round(volume / avg_vol_10d, 2) if avg_vol_10d > 0 else 1.0
+                    if 10 <= _now_tr.hour < 18 and _now_tr.weekday() < 5:
+                        elapsed_mins = max(30, (_now_tr.hour - 10) * 60 + _now_tr.minute)
+                        session_frac = min(1.0, max(0.125, elapsed_mins / 480.0))
+                        vol_pace = round(vol_mult_raw / session_frac, 2)
+                    else:
+                        vol_pace = vol_mult_raw
+                    vol_mult = vol_pace
 
                     # Gün İçi Pozisyon ve Güç
                     rng = d_high - d_low
@@ -232,13 +250,14 @@ class TradingViewBulkProvider(BaseDataProvider):
                     ceiling_target = round(price * 1.10, 2)
                     dist_to_ceiling = round(((ceiling_target - price) / price) * 100, 2) if price > 0 else 10.0
 
-                    # Skor Hesaplama
+                    # Skor Hesaplama (Gerçek çoklu trend + hız + hacim temposu)
                     score = 50.0
                     if price > ema200 > 0: score += 15.0
                     if price > ema50 > 0: score += 10.0
+                    if price > ema20 > 0: score += 5.0
                     if change_pct > 0: score += min(change_pct * 3.0, 15.0)
-                    if vol_mult >= 1.5: score += 10.0
-                    if 45.0 <= rsi <= 68.0: score += 10.0
+                    if vol_pace >= 1.3: score += 10.0
+                    if 45.0 <= rsi <= 68.0: score += 5.0
                     if macd > macd_sig: score += 5.0
                     score = round(max(10.0, min(99.0, score)), 1)
 
@@ -255,9 +274,15 @@ class TradingViewBulkProvider(BaseDataProvider):
                         "Volume": volume,
                         "Money_Volume": money_vol,
                         "Vol_Multiplier": vol_mult,
+                        "Vol_Multiplier_Raw": vol_mult_raw,
+                        "Vol_Pace": vol_pace,
                         "Vol_SMA10": avg_vol_10d,
+                        "Daily_EMA10": round(ema10, 2),
+                        "Daily_EMA20": round(ema20, 2),
                         "Daily_EMA50": round(ema50, 2),
                         "Daily_EMA200": round(ema200, 2),
+                        "High_1M": round(high_1m, 2),
+                        "Perf_W": round(perf_w, 2),
                         "ATR": round(atr, 2),
                         "MACD": round(macd, 2),
                         "MACD_Signal": round(macd_sig, 2),

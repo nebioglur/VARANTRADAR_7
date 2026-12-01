@@ -231,7 +231,7 @@ class MarketDataManager:
         conn.close()
 
     @classmethod
-    def record_live_bar_snapshot(cls, date_str: str, all_symbols_stats: dict):
+    def record_live_bar_snapshot(cls, date_str: str, all_symbols_stats: dict, extra_symbols: list = None):
         """
         Canlı fiyat akışından (push, scanner, bridge) her 5 dakikalık periyot için
         sentetik OHLCV barı üretir ve SQLite market_data tablosuna UPSERT eder.
@@ -260,8 +260,12 @@ class MarketDataManager:
         conn = get_connection()
         cursor = conn.cursor()
 
-        # Hedef semboller: Açık pozisyonlar + o günün sinyalleri + ilk 60 hisse
+        # Hedef semboller: Açık pozisyonlar + o günün sinyalleri + aday listesi + skorlu ilk 80 hisse
         target_syms = set()
+        if extra_symbols:
+            for es in extra_symbols:
+                if es:
+                    target_syms.add(es if str(es).endswith(".IS") else f"{es}.IS")
         try:
             cursor.execute("SELECT DISTINCT symbol FROM trades WHERE exit_time IS NULL")
             target_syms.update(r["symbol"] for r in cursor.fetchall())
@@ -270,7 +274,12 @@ class MarketDataManager:
         except Exception:
             pass
 
-        for s in list(all_symbols_stats.keys())[:60]:
+        sorted_syms = sorted(
+            [k for k, v in all_symbols_stats.items() if isinstance(v, dict)],
+            key=lambda k: (float(all_symbols_stats[k].get("Score") or 0), float(all_symbols_stats[k].get("Money_Volume") or 0)),
+            reverse=True,
+        )
+        for s in sorted_syms[:80]:
             target_syms.add(s)
 
         upsert_sql = """
