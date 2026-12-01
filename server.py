@@ -2915,22 +2915,22 @@ def api_system_push_trades():
                             realized_pnl = excluded.realized_pnl,
                             pnl_pct = excluded.pnl_pct,
                             exit_reason = excluded.exit_reason,
-                            strategy_name = excluded.strategy_name,
-                            entry_score = excluded.entry_score,
-                            entry_checks = excluded.entry_checks,
-                            atr_value = excluded.atr_value,
-                            risk_amount = excluded.risk_amount,
-                            market_regime = excluded.market_regime,
+                            strategy_name = COALESCE(excluded.strategy_name, trades.strategy_name),
+                            entry_score = CASE WHEN excluded.entry_score > 0 THEN excluded.entry_score ELSE trades.entry_score END,
+                            entry_checks = COALESCE(NULLIF(excluded.entry_checks, '{}'), trades.entry_checks),
+                            atr_value = CASE WHEN excluded.atr_value > 0 THEN excluded.atr_value ELSE trades.atr_value END,
+                            risk_amount = CASE WHEN excluded.risk_amount > 0 THEN excluded.risk_amount ELSE trades.risk_amount END,
+                            market_regime = COALESCE(excluded.market_regime, trades.market_regime),
                             xu100_at_entry = COALESCE(excluded.xu100_at_entry, trades.xu100_at_entry),
                             vwap_at_entry = COALESCE(excluded.vwap_at_entry, trades.vwap_at_entry),
                             initial_stop = COALESCE(excluded.initial_stop, trades.initial_stop),
-                            mfe_pct = COALESCE(excluded.mfe_pct, trades.mfe_pct),
-                            mae_pct = COALESCE(excluded.mae_pct, trades.mae_pct),
+                            mfe_pct = CASE WHEN excluded.mfe_pct != 0 THEN excluded.mfe_pct ELSE trades.mfe_pct END,
+                            mae_pct = CASE WHEN excluded.mae_pct != 0 THEN excluded.mae_pct ELSE trades.mae_pct END,
                             tp1_price = COALESCE(excluded.tp1_price, trades.tp1_price),
-                            tp1_hit = COALESCE(excluded.tp1_hit, trades.tp1_hit),
-                            breakeven_moved = COALESCE(excluded.breakeven_moved, trades.breakeven_moved),
-                            r_multiple = COALESCE(excluded.r_multiple, trades.r_multiple),
-                            hold_minutes = COALESCE(excluded.hold_minutes, trades.hold_minutes)
+                            tp1_hit = MAX(COALESCE(trades.tp1_hit, 0), COALESCE(excluded.tp1_hit, 0)),
+                            breakeven_moved = MAX(COALESCE(trades.breakeven_moved, 0), COALESCE(excluded.breakeven_moved, 0)),
+                            r_multiple = CASE WHEN excluded.r_multiple != 0 THEN excluded.r_multiple ELSE trades.r_multiple END,
+                            hold_minutes = CASE WHEN excluded.hold_minutes > 0 THEN excluded.hold_minutes ELSE trades.hold_minutes END
                     """, (
                         o_key,
                         d_str,
@@ -2977,9 +2977,9 @@ def api_system_push_trades():
                     _dpnl = float((_agg['pnl'] if hasattr(_agg, 'keys') else _agg[0]) or 0.0)
                     _dn = int((_agg['n'] if hasattr(_agg, 'keys') else _agg[1]) or 0)
                     _dw = int((_agg['wins'] if hasattr(_agg, 'keys') else _agg[2]) or 0)
-                    cur.execute("SELECT end_equity FROM equity_log WHERE owner=? AND date_str<? ORDER BY date_str DESC LIMIT 1", (_ro, _rd))
-                    _pr = cur.fetchone()
-                    _seq = float((_pr['end_equity'] if hasattr(_pr, 'keys') else _pr[0]) or 500000.0) if _pr else 500000.0
+                    cur.execute("SELECT COALESCE(SUM(realized_pnl), 0.0) FROM trades WHERE owner=? AND date_str<? AND exit_time IS NOT NULL", (_ro, _rd))
+                    _hist_pnl = float((cur.fetchone() or [0])[0] or 0.0)
+                    _seq = round(500000.0 + _hist_pnl, 2)
                     cur.execute(
                         "INSERT INTO equity_log (owner, date_str, start_equity, end_equity, daily_pnl, total_trades, win_trades) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(owner, date_str) DO UPDATE SET "
@@ -3449,7 +3449,8 @@ def api_simulation_sync_audit():
 
             c.execute(
                 "SELECT id, owner, date_str, symbol, entry_time, entry_price, shares, initial_stop, tp1_price, "
-                "exit_time, exit_price, pnl_val, realized_pnl, pnl_pct, exit_reason, tp1_hit "
+                "exit_time, exit_price, pnl_val, realized_pnl, pnl_pct, exit_reason, tp1_hit, "
+                "strategy_name, entry_score, atr_value, risk_amount, market_regime, mfe_pct, mae_pct, r_multiple, hold_minutes "
                 "FROM trades WHERE owner=? AND date_str=? ORDER BY entry_time ASC",
                 (effective_owner, target_date)
             )
