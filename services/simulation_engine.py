@@ -1025,18 +1025,27 @@ class SimulationEngine:
             return
 
         current_cash = self.daily_budget
-        
-        # Mevcut islemleri veritabanindan oku: Ayni gun ayni hisseye tek islem kurali
+
+        # Mevcut islemleri veritabanindan oku: Telegram AL/SAT ile %100 birebir kilit!
+        # Onceki taramalarda acilmis ACIK veya KAPANMIS pozisyonlarin giris fiyati, lot adedi,
+        # stop ve TP1 seviyeleri korunur; ayni gun tekrar acilmaz/degistirilmez.
         existing_today_trades = {}
         try:
             conn_chk = get_connection()
             cur_chk = conn_chk.cursor()
             cur_chk.execute(
-                "SELECT symbol, entry_time, entry_price, shares, exit_time FROM trades WHERE owner=? AND date_str=?",
+                "SELECT * FROM trades WHERE owner=? AND date_str=? ORDER BY id ASC",
                 (self.owner, date_str)
             )
             for er in cur_chk.fetchall():
-                existing_today_trades[er['symbol']] = dict(er)
+                er_dict = dict(er)
+                sym_k = er_dict.get('symbol')
+                if not sym_k:
+                    continue
+                if '[TP1]' in str(er_dict.get('entry_time') or ''):
+                    continue
+                if sym_k not in existing_today_trades:
+                    existing_today_trades[sym_k] = er_dict
             conn_chk.close()
         except Exception:
             pass
@@ -1046,6 +1055,72 @@ class SimulationEngine:
         stopped_out_symbols = set()
         traded_today_symbols = set()
         stop_times = {}
+
+        for ex_sym, er in existing_today_trades.items():
+            traded_today_symbols.add(ex_sym)
+            ep = float(er.get('entry_price') or 0.0)
+            sh = int(er.get('shares') or 0)
+            if ep <= 0 or sh <= 0:
+                continue
+            if er.get('exit_time'):
+                # Onceden kapanmis islem: bakiye ve gunluk zarar/streak muhasebesine ekle
+                pv = float(er.get('pnl_val') or 0.0)
+                current_cash += pv
+                completed_trades.append(er)
+                if 'STOP' in str(er.get('exit_reason') or '').upper():
+                    stopped_out_symbols.add(ex_sym)
+            else:
+                # Telegram AL gonderilmis CANLI ACIK POZISYON: lot/fiyat/stop/tp1 birebir kilitli tutulur!
+                current_cash -= (sh * ep) * 1.0004
+                init_sl = float(er.get('initial_stop') or 0.0)
+                if init_sl <= 0 or init_sl >= ep:
+                    init_sl = round(ep * 0.968, 2)
+                tp1_v = float(er.get('tp1_price') or 0.0)
+                if tp1_v <= ep:
+                    tp1_v = round(ep * 1.024, 2)
+                ceil_v = round(ep * 1.10, 2)
+                tp2_v = min(ceil_v, max(round(tp1_v * 1.01, 2), round(ep * (1.0 + 0.10 * _tp2_mult), 2)))
+                scaled_flag = bool(er.get('tp1_hit'))
+                if scaled_flag:
+                    init_sl = max(init_sl, round(ep * 1.0012, 2))
+                active_trades.append({
+                    'symbol': ex_sym,
+                    'entry_time': str(er.get('entry_time')),
+                    'entry_price': ep,
+                    'ceiling_target': ceil_v,
+                    'stop_price': init_sl,
+                    'initial_stop': init_sl,
+                    'tp1_price': tp1_v,
+                    'tp2_price': tp2_v,
+                    'shares': sh,
+                    'status': 'OPEN',
+                    'scaled_out': scaled_flag,
+                    'is_reentry': False,
+                    'is_runner': bool(is_offensive and scaled_flag),
+                    'is_offensive': is_offensive,
+                    'is_freeroll': False,
+                    'trading_gear': trading_gear,
+                    'strategy_name': er.get('strategy_name') or 'Kilitli Canlı Pozisyon',
+                    'entry_score': float(er.get('entry_score') or 95.0),
+                    'entry_checks': er.get('entry_checks') or '',
+                    'atr_value': float(er.get('atr_value') or (ep * 0.02)),
+                    'risk_amount': float(er.get('risk_amount') or 1250.0),
+                    'market_regime': er.get('market_regime') or market_regime,
+                    'sector_name': '',
+                    '_sector_name': '',
+                    'engine_version': er.get('engine_version') or 'V8_ELITE',
+                    'stop_model': er.get('stop_model') or 'ATR 1.8x + Destek',
+                    'xu100_at_entry': er.get('xu100_at_entry') if er.get('xu100_at_entry') is not None else xu100_change,
+                    'vwap_at_entry': float(er.get('vwap_at_entry') or ep),
+                    'mfe_pct': float(er.get('mfe_pct') or 0.0),
+                    'mae_pct': float(er.get('mae_pct') or 0.0),
+                    'tp1_hit': int(er.get('tp1_hit') or 0),
+                    'breakeven_moved': int(er.get('breakeven_moved') or 0),
+                    'r_multiple': float(er.get('r_multiple') or 0.0),
+                    'hold_minutes': int(er.get('hold_minutes') or 0),
+                    'owner': self.owner,
+                    '_locked_db': True,
+                })
         
         pending_signals = []
         dfs = {}
@@ -1182,6 +1257,28 @@ class SimulationEngine:
                 dfs[sym] = df
                 for t in df.index:
                     all_times.add(t)
+
+        # Kilitli açık pozisyonların 5m barları candidate_pool dışındaysa yine yükle (TP/SL/EOD takibi için)
+        for _lt in active_trades:
+            _lsym = _lt['symbol']
+            if _lsym not in dfs:
+                _ldf = MarketDataManager.get_market_data(date_str, _lsym)
+                if not _ldf.empty:
+                    if getattr(_ldf.index, 'tz', None) is not None or str(getattr(_ldf.index, 'dtype', '')) == 'object':
+                        try:
+                            _norm = []
+                            for _t in _ldf.index:
+                                _ts = pd.Timestamp(_t)
+                                if _ts.tzinfo is not None:
+                                    _ts = _ts.tz_convert('Europe/Istanbul').tz_localize(None)
+                                _norm.append(_ts)
+                            _ldf.index = pd.DatetimeIndex(_norm)
+                        except Exception:
+                            pass
+                    _ldf = _ldf[~_ldf.index.duplicated(keep='last')].sort_index()
+                    dfs[_lsym] = _ldf
+                    for _t in _ldf.index:
+                        all_times.add(_t)
                 
                 phase = str(s.get('morning_phase', ''))
                 meta = s.get('_metadata') or {}
@@ -1302,14 +1399,17 @@ class SimulationEngine:
                         sell_vol = out_shares * scale_out_price
                         comm = (buy_vol + sell_vol) * 0.0004
                         net_profit = (out_shares * (scale_out_price - entry)) - comm
-                        current_cash += sell_vol - comm 
-                        
+                        current_cash += sell_vol - comm
+
                         # Artık geride kalan lotlar için stop maliyet + komisyona çekilir! (SIFIR RİSKLİ KASA)
-                        trade['stop_price'] = entry * 1.0010
+                        trade['stop_price'] = round(entry * 1.0012, 2)
+                        trade['tp1_hit'] = 1
+                        trade['breakeven_moved'] = 1
+                        trade['realized_pnl'] = float(trade.get('realized_pnl') or 0.0) + net_profit
                         if is_offensive:
                             trade['is_runner'] = True
-                            trade['reason_prefix'] = "🚀 [RUNNER TAVAN AVCISI] " 
-                        
+                            trade['reason_prefix'] = "🚀 [RUNNER TAVAN AVCISI] "
+
                         completed_trades.append({
                             'symbol': sym,
                             'entry_time': trade['entry_time'] + ' [TP1]',
@@ -1318,6 +1418,7 @@ class SimulationEngine:
                             'exit_time': str(current_time),
                             'exit_price': scale_out_price,
                             'pnl_val': net_profit,
+                            'realized_pnl': net_profit,
                             'pnl_pct': (net_profit / buy_vol * 100) if buy_vol > 0 else 0.0,
                             'exit_reason': f"⚖️ KADEMELİ TP1 (%{_tp1_pct} SATILDI, STOP MALİYETE ÇEKİLDİ)",
                             'strategy_name': trade.get('strategy_name'),
@@ -1325,14 +1426,14 @@ class SimulationEngine:
                             'entry_checks': trade.get('entry_checks'),
                             'atr_value': trade.get('atr_value'),
                             'risk_amount': trade.get('risk_amount'),
-                            'market_regime': trade.get('market_regime')
+                            'market_regime': trade.get('market_regime'),
+                            'tp1_hit': 1,
+                            'breakeven_moved': 1,
+                            'stop_price': trade['stop_price'],
+                            'owner': self.owner,
                         })
 
-                        completed_trades[-1]['owner'] = self.owner
-                        completed_trades[-1]['engine_version'] = trade.get('engine_version', 'V8_ELITE')
-                        self._save_single_trade(str(current_time)[:10], completed_trades[-1])
-
-                        # Telegram: TP1 otomatik kismi kâr alma emri bildirimi (atomik dedup korumalı)
+                        # Telegram: TP1 otomatik kismi kâr alma emri bildirimi (hayalet satır eklemeden ana satırı günceller)
                         try:
                             from services.telegram_bot import notify_sim_trade
                             notify_sim_trade(sym, "SAT (TP1)", scale_out_price,
@@ -1341,23 +1442,24 @@ class SimulationEngine:
                                          str(current_time)[:10], completed_trades[-1])
                         except Exception:
                             pass
-                            
+
                 if sell_price is not None:
                     trade['status'] = 'CLOSED'
                     trade['exit_time'] = str(current_time)
                     trade['exit_price'] = sell_price
-                    
+
                     buy_volume = trade['shares'] * trade['entry_price']
                     sell_volume = trade['shares'] * sell_price
                     buy_commission = buy_volume * 0.0004
                     sell_commission = sell_volume * 0.0004
                     gross_pnl = trade['shares'] * (sell_price - trade['entry_price'])
                     trade['pnl_val'] = gross_pnl - buy_commission - sell_commission
+                    trade['realized_pnl'] = trade['pnl_val']
                     trade['pnl_pct'] = (trade['pnl_val'] / buy_volume * 100) if buy_volume > 0 else 0.0
-                    
+
                     if "🔄" not in trade.get('exit_reason', '') and trade.get('is_reentry', False):
                         reason = "🔄 " + reason
-                        
+
                     trade['exit_reason'] = reason
                     trade['owner'] = self.owner
                     trade['engine_version'] = trade.get('engine_version', 'V8_ELITE')
@@ -1518,10 +1620,8 @@ class SimulationEngine:
                     break
 
                 sym = s['symbol']
-                if sym in open_symbols or sym in stopped_out_symbols:
+                if sym in open_symbols or sym in stopped_out_symbols or sym in traded_today_symbols:
                     continue
-
-                # KATI PENNY STOCK ENGELİ: Fiyatı 8.0 TL altındaki sığ hisseler ASLA giremez!
                 s_p = float(s.get('morning_price') or s.get('Price') or 0.0)
                 if 0 < s_p < 8.0:
                     to_remove.append(s)
@@ -1879,13 +1979,26 @@ class SimulationEngine:
 
         conn = get_connection()
         c = conn.cursor()
+        # Eski günlerden kalan kapanmamış hayalet pozisyonları sessizce kapat (bugünün işlemlerini kirletmez)
+        try:
+            c.execute("""
+                UPDATE trades
+                SET exit_time = date_str || ' 17:50:00',
+                    exit_price = CASE WHEN exit_price IS NOT NULL THEN exit_price WHEN shares > 0 THEN entry_price + (pnl_val / shares) ELSE entry_price END,
+                    realized_pnl = COALESCE(pnl_val, 0.0),
+                    exit_reason = 'SEANS SONU NAKITE GECIS (17:50)'
+                WHERE owner = ? AND exit_time IS NULL AND date_str < ?
+            """, (self.owner, today_str))
+            conn.commit()
+        except Exception:
+            pass
         c.execute("""
             SELECT id, date_str, symbol, entry_time, entry_price, shares, atr_value,
                    strategy_name, entry_score, entry_checks, risk_amount, market_regime, engine_version,
                    mfe_pct, mae_pct, initial_stop, tp1_price, tp1_hit, breakeven_moved
             FROM trades
-            WHERE owner = ? AND exit_time IS NULL
-        """, (self.owner,))
+            WHERE owner = ? AND date_str = ? AND exit_time IS NULL
+        """, (self.owner, today_str))
         open_rows = [dict(r) for r in c.fetchall()]
         conn.close()
 
@@ -1968,7 +2081,9 @@ class SimulationEngine:
                 stop_pct = min(stop_pct, 0.020)
                 stop_px = max(stop_px, round(entry_px * (1.0 - stop_pct), 2))
 
-            tp1_px = round(entry_px * 1.025, 2)
+            tp1_px = float(r.get('tp1_price') or 0.0)
+            if tp1_px <= entry_px:
+                tp1_px = round(entry_px * 1.025, 2)
             is_stopped = (live_px <= stop_px) or (pnl_pct <= (-2.0 if is_index_dump else -3.2))
 
             # 🛡️ CANLI BORSA DOĞRULAMASI (BIST TEYİT ZIRHI):
@@ -1997,7 +2112,7 @@ class SimulationEngine:
             reason = ""
             if is_stopped:
                 slippage_tl = max(0.0, round(shares * (stop_px - live_px), 2))
-                if net_pnl >= 0 or trail_label:
+                if net_pnl >= 0:
                     reason = f"🛡️ {trail_label or 'İZ SÜREN KORUMA'} (%{pnl_pct:+.2f})"
                 elif slippage_tl > (shares * entry_px * 0.003): # %0.3'ten fazla gap kayması varsa
                     reason = f"⛔ GAP STOP (%{pnl_pct:+.2f}, Kayma: -{slippage_tl:.0f}₺)"

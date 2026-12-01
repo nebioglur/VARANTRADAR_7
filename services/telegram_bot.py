@@ -965,18 +965,20 @@ def notify_sim_trade(symbol: str, action: str, price: float, pnl_pct: float = 0.
 
     logger.info("[TG-TRADE] Bildirim hazirlaniyor: %s %s %s @ %.2f", date_str, symbol, action, price)
 
-    # Otomatik DB senkronizasyonu: Telegram bildirimi giden her islem
-    # aninda trades tablosunda da garantiye alinir.
+    # Otomatik DB senkronizasyonu: Telegram bildirimi giden her AL/SAT islemi
+    # aninda ve eksiksiz sekilde trades tablosunda garantiye alinir (hayalet [TP1] satiri uretmeden).
     try:
         _t_owner = trade.get('owner') or os.environ.get('ADMIN_OWNER', 'local:nebioglur')
-        _t_entry_time = str(trade.get('entry_time') or event_time)
-        if 'TP1' in action and '[TP1]' not in _t_entry_time:
-            _t_entry_time = _t_entry_time + ' [TP1]'
+        _raw_entry_t = str(trade.get('entry_time') or event_time).replace(' [TP1]', '').strip()
+        _t_entry_time = _raw_entry_t
         _t_entry_price = float(trade.get('entry_price') or price)
-        _t_exit_time = trade.get('exit_time') or (event_time if "SAT" in action else None)
-        _t_exit_price = trade.get('exit_price') or (price if "SAT" in action else None)
+        _is_tp1_event = ('TP1' in action.upper())
+        _is_sell_event = ('SAT' in action.upper()) and not _is_tp1_event
+        _t_exit_time = (trade.get('exit_time') or event_time) if _is_sell_event else None
+        _t_exit_price = (trade.get('exit_price') or price) if _is_sell_event else None
         _t_shares = int(trade.get('shares') or 0)
         _t_pnl_val = float(trade.get('pnl_val') or 0.0)
+        _t_realized = float(trade.get('realized_pnl') if trade.get('realized_pnl') is not None else (_t_pnl_val if _is_sell_event else 0.0))
         _t_pnl_pct = float(trade.get('pnl_pct') or pnl_pct)
         _t_reason = str(trade.get('exit_reason') or reason)
         _t_strat = str(trade.get('strategy_name') or "")
@@ -986,37 +988,69 @@ def notify_sim_trade(symbol: str, action: str, price: float, pnl_pct: float = 0.
         _t_risk = float(trade.get('risk_amount') or 0.0)
         _t_regime = str(trade.get('market_regime') or "")
         _t_ver = str(trade.get('engine_version') or 'V8_ELITE')
+        _t_init_stop = trade.get('initial_stop') or trade.get('stop_price')
+        _t_tp1_px = trade.get('tp1_price')
+        _t_xu = trade.get('xu100_at_entry')
+        _t_vwap = trade.get('vwap_at_entry')
+        _t_mfe = float(trade.get('mfe_pct') or 0.0)
+        _t_mae = float(trade.get('mae_pct') or 0.0)
+        _t_rmult = float(trade.get('r_multiple') or 0.0)
+        _t_hold = int(trade.get('hold_minutes') or 0)
 
         _conn = get_connection()
         try:
             _cur = _conn.cursor()
-            _cur.execute("""
-                INSERT INTO trades (
-                    owner, date_str, symbol, entry_time, entry_price, exit_time,
-                    exit_price, shares, pnl_val, realized_pnl, pnl_pct, exit_reason, strategy_name,
-                    entry_score, entry_checks, atr_value, risk_amount, market_regime, engine_version
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(owner, date_str, symbol, entry_time) DO UPDATE SET
-                    exit_time=COALESCE(excluded.exit_time, trades.exit_time),
-                    exit_price=COALESCE(excluded.exit_price, trades.exit_price),
-                    shares=CASE WHEN excluded.shares > 0 THEN excluded.shares ELSE trades.shares END,
-                    pnl_val=CASE WHEN excluded.pnl_val != 0 THEN excluded.pnl_val ELSE trades.pnl_val END,
-                    pnl_pct=CASE WHEN excluded.pnl_pct != 0 THEN excluded.pnl_pct ELSE trades.pnl_pct END,
-                    exit_reason=COALESCE(excluded.exit_reason, trades.exit_reason),
-                    strategy_name=COALESCE(excluded.strategy_name, trades.strategy_name),
-                    entry_score=COALESCE(excluded.entry_score, trades.entry_score),
-                    entry_checks=COALESCE(excluded.entry_checks, trades.entry_checks),
-                    atr_value=COALESCE(excluded.atr_value, trades.atr_value),
-                    risk_amount=COALESCE(excluded.risk_amount, trades.risk_amount),
-                    market_regime=COALESCE(excluded.market_regime, trades.market_regime),
-                    engine_version=COALESCE(excluded.engine_version, trades.engine_version)
-            """, (
-                _t_owner, date_str, symbol, _t_entry_time, _t_entry_price,
-                _t_exit_time, _t_exit_price, _t_shares, _t_pnl_val,
-                float(trade.get('realized_pnl') or 0.0), _t_pnl_pct, _t_reason,
-                _t_strat, _t_score, _t_checks, _t_atr, _t_risk, _t_regime, _t_ver
-            ))
+            if _is_tp1_event:
+                _cur.execute("""
+                    UPDATE trades
+                    SET tp1_hit = 1,
+                        breakeven_moved = 1,
+                        initial_stop = COALESCE(?, initial_stop),
+                        realized_pnl = COALESCE(realized_pnl, 0.0) + ?,
+                        exit_reason = COALESCE(?, exit_reason)
+                    WHERE owner = ? AND date_str = ? AND symbol = ? AND entry_time = ?
+                """, (_t_init_stop, _t_pnl_val, _t_reason, _t_owner, date_str, symbol, _t_entry_time))
+            else:
+                _cur.execute("""
+                    INSERT INTO trades (
+                        owner, date_str, symbol, entry_time, entry_price, exit_time,
+                        exit_price, shares, pnl_val, realized_pnl, pnl_pct, exit_reason, strategy_name,
+                        entry_score, entry_checks, atr_value, risk_amount, market_regime, engine_version,
+                        xu100_at_entry, vwap_at_entry, initial_stop, mfe_pct, mae_pct, tp1_price,
+                        tp1_hit, breakeven_moved, r_multiple, hold_minutes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner, date_str, symbol, entry_time) DO UPDATE SET
+                        exit_time=COALESCE(excluded.exit_time, trades.exit_time),
+                        exit_price=COALESCE(excluded.exit_price, trades.exit_price),
+                        shares=CASE WHEN excluded.shares > 0 AND trades.exit_time IS NULL THEN trades.shares ELSE CASE WHEN excluded.shares > 0 THEN excluded.shares ELSE trades.shares END END,
+                        pnl_val=CASE WHEN excluded.pnl_val != 0 THEN excluded.pnl_val ELSE trades.pnl_val END,
+                        realized_pnl=CASE WHEN excluded.realized_pnl != 0 THEN excluded.realized_pnl ELSE trades.realized_pnl END,
+                        pnl_pct=CASE WHEN excluded.pnl_pct != 0 THEN excluded.pnl_pct ELSE trades.pnl_pct END,
+                        exit_reason=COALESCE(excluded.exit_reason, trades.exit_reason),
+                        strategy_name=COALESCE(excluded.strategy_name, trades.strategy_name),
+                        entry_score=COALESCE(excluded.entry_score, trades.entry_score),
+                        entry_checks=COALESCE(excluded.entry_checks, trades.entry_checks),
+                        atr_value=COALESCE(excluded.atr_value, trades.atr_value),
+                        risk_amount=COALESCE(excluded.risk_amount, trades.risk_amount),
+                        market_regime=COALESCE(excluded.market_regime, trades.market_regime),
+                        engine_version=COALESCE(excluded.engine_version, trades.engine_version),
+                        xu100_at_entry=COALESCE(excluded.xu100_at_entry, trades.xu100_at_entry),
+                        vwap_at_entry=COALESCE(excluded.vwap_at_entry, trades.vwap_at_entry),
+                        initial_stop=COALESCE(trades.initial_stop, excluded.initial_stop),
+                        tp1_price=COALESCE(trades.tp1_price, excluded.tp1_price),
+                        mfe_pct=COALESCE(excluded.mfe_pct, trades.mfe_pct),
+                        mae_pct=COALESCE(excluded.mae_pct, trades.mae_pct),
+                        r_multiple=COALESCE(excluded.r_multiple, trades.r_multiple),
+                        hold_minutes=COALESCE(excluded.hold_minutes, trades.hold_minutes)
+                """, (
+                    _t_owner, date_str, symbol, _t_entry_time, _t_entry_price,
+                    _t_exit_time, _t_exit_price, _t_shares, _t_pnl_val,
+                    _t_realized, _t_pnl_pct, _t_reason,
+                    _t_strat, _t_score, _t_checks, _t_atr, _t_risk, _t_regime, _t_ver,
+                    _t_xu, _t_vwap, _t_init_stop, _t_mfe, _t_mae, _t_tp1_px,
+                    int(trade.get('tp1_hit') or 0), int(trade.get('breakeven_moved') or 0), _t_rmult, _t_hold
+                ))
             _conn.commit()
         finally:
             _conn.close()

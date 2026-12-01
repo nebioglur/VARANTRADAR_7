@@ -3319,6 +3319,18 @@ def api_simulation_live_orders():
                 ORDER BY entry_time DESC, id DESC
             """, (owner, date_str))
             trades = [dict(row) for row in cursor.fetchall()]
+            if not trades and owner != 'local:nebioglur':
+                cursor.execute("""
+                    SELECT id, date_str, symbol, entry_time, entry_price, exit_time,
+                           exit_price, shares, pnl_val, pnl_pct, exit_reason,
+                           strategy_name, entry_score, atr_value, risk_amount, market_regime,
+                           xu100_at_entry, vwap_at_entry, initial_stop, stop_model,
+                           mfe_pct, mae_pct, tp1_price, tp1_hit, breakeven_moved, r_multiple, hold_minutes
+                    FROM trades
+                    WHERE owner='local:nebioglur' AND date_str=?
+                    ORDER BY entry_time DESC, id DESC
+                """, (date_str,))
+                trades = [dict(row) for row in cursor.fetchall()]
 
         orders = []
         for trade in trades:
@@ -3387,7 +3399,7 @@ def api_simulation_live_data():
 
         owner = get_owner_key()
         # Otonom arka plan döngüsü: PA canlı veriyi yenilediğinde veya 120s cooldown dolduğunda simülasyonu çalıştır
-        if (tv_refreshed or (time.time() - float(_LAST_SIM_AUTO_SYNC_TS)) > 120) and 10 <= now_ist.hour <= 17 and dash_stats:
+        if (tv_refreshed or (time.time() - float(_LAST_SIM_AUTO_SYNC_TS)) > 120) and (10 <= now_ist.hour <= 17 or (now_ist.hour == 18 and now_ist.minute <= 15)) and dash_stats:
             _sync_signals_and_run_simulation(today_str, GLOBAL_DASHBOARD_CACHE, owner=owner)
         else:
             # Açık pozisyonları canlı TradingView fiyatlarıyla değerlendir ve stop/kâr al tetikle
@@ -4139,17 +4151,37 @@ def api_simulation_daily_pnl():
             conn.row_factory = SmartRow
             c = conn.cursor()
             owner = get_owner_key()
-            
-            # Seans sonu (17:50+) otomatik nakde geçiş kontrolü:
-            # Saat 17:50 ve sonrasında açıkta kalan tüm pozisyonlar kesin olarak kapatılıp %100 nakde geçirilir.
+
+            # Kullanici baska hesapla giris yapmis ve kendi islem defteri bugun bossa,
+            # sistemin Telegram AL/SAT motoru olan local:nebioglur defterini goster
+            effective_owner = owner
             _now_ist = datetime.now(ZoneInfo("Europe/Istanbul")) if ZoneInfo else datetime.now()
             _today_ist = _now_ist.strftime("%Y-%m-%d")
+            if owner != 'local:nebioglur':
+                c.execute("SELECT COUNT(*) FROM trades WHERE owner=? AND date_str >= '2026-12-01'", (owner,))
+                _has_own_recent = int((c.fetchone() or [0])[0] or 0) > 0
+                if not _has_own_recent:
+                    c.execute("SELECT COUNT(*) FROM trades WHERE owner='local:nebioglur'")
+                    if int((c.fetchone() or [0])[0] or 0) > 0:
+                        effective_owner = 'local:nebioglur'
+
+            # Seans sonu (17:50+) otomatik nakde geçiş kontrolü:
+            # Oncelikle canli SimulationEngine fiyatlamasini ve Telegram SAT bildirimini calistir,
+            # geride acik kalmis satir olursa guvenlik ağı ile 17:50 kapanisina al.
             should_close_today = _now_ist.time() >= time(17, 50)
+            if should_close_today:
+                try:
+                    c.execute("SELECT COUNT(*) FROM trades WHERE owner=? AND date_str=? AND exit_time IS NULL", (effective_owner, _today_ist))
+                    if int((c.fetchone() or [0])[0] or 0) > 0:
+                        from services.simulation_engine import SimulationEngine
+                        SimulationEngine(daily_budget=500000.0, owner=effective_owner).evaluate_live_positions(GLOBAL_DASHBOARD_CACHE.get("all_symbols_stats", {}))
+                except Exception:
+                    pass
             c.execute('''
                 UPDATE trades SET
                     exit_time = date_str || ' 17:50:00',
                     exit_price = CASE WHEN exit_price IS NOT NULL THEN exit_price WHEN shares > 0 THEN entry_price + (pnl_val / shares) ELSE entry_price END,
-                    realized_pnl = pnl_val,
+                    realized_pnl = COALESCE(pnl_val, 0.0),
                     exit_reason = CASE
                         WHEN exit_reason LIKE '%TP1%' THEN '⚖️ KADEMELİ TP1 (%50 SATILDI, STOP MALİYETE ÇEKİLDİ) + SEANS SONU NAKITE GECIS (17:50)'
                         ELSE 'SEANS SONU NAKITE GECIS (17:50)'
@@ -4159,7 +4191,7 @@ def api_simulation_daily_pnl():
             conn.commit()
 
             # Fetch daily equity log (hesaba ozel, tum gecmis aylar dahil)
-            c.execute("SELECT * FROM equity_log WHERE owner=? ORDER BY date_str ASC", (owner,))
+            c.execute("SELECT * FROM equity_log WHERE owner=? ORDER BY date_str ASC", (effective_owner,))
             equity_rows = c.fetchall()
             equity_curve = [dict(row) for row in equity_rows]
             if not equity_curve:
@@ -4167,7 +4199,7 @@ def api_simulation_daily_pnl():
                 equity_curve = [{"date_str": datetime.now().strftime("%Y-%m-%d"), "start_equity": 500000.0, "end_equity": 500000.0, "total_pnl": 0.0}]
 
             # Fetch all retained trades for this account, open and closed.
-            c.execute("SELECT * FROM trades WHERE owner=? ORDER BY date_str DESC, entry_time DESC", (owner,))
+            c.execute("SELECT * FROM trades WHERE owner=? ORDER BY date_str DESC, entry_time DESC", (effective_owner,))
             trade_rows = c.fetchall()
             trades = [dict(row) for row in trade_rows]
             if not trades:
@@ -4317,14 +4349,14 @@ def api_simulation_daily_pnl():
                 previous_end = row["end_equity"]
             
             # KÜMÜLATİF ASLA SIFIRLANMAYAN YEKÜN HESABI (TÜM AYLAR VE ANLIK AÇIK POZİSYONLAR DAHİL)
-            c.execute("SELECT COUNT(*), COALESCE(SUM(pnl_val), 0.0), SUM(CASE WHEN pnl_val > 0 THEN 1 ELSE 0 END) FROM trades WHERE owner=? AND exit_time IS NOT NULL", (owner,))
+            c.execute("SELECT COUNT(*), COALESCE(SUM(pnl_val), 0.0), SUM(CASE WHEN pnl_val > 0 THEN 1 ELSE 0 END) FROM trades WHERE owner=? AND exit_time IS NOT NULL", (effective_owner,))
             tot_row = c.fetchone()
             all_time_closed_trades = int(tot_row[0] or 0)
             all_time_closed_pnl = round(float(tot_row[1] or 0.0), 2)
             all_time_wins = int(tot_row[2] or 0)
             
             try:
-                c.execute("SELECT COALESCE(SUM(pnl_val), 0.0), COUNT(*) FROM live_positions WHERE owner=? AND pnl_val IS NOT NULL", (owner,))
+                c.execute("SELECT COALESCE(SUM(pnl_val), 0.0), COUNT(*) FROM live_positions WHERE owner=? AND pnl_val IS NOT NULL", (effective_owner,))
                 lp_row = c.fetchone()
                 open_pnl = round(float(lp_row[0] or 0.0), 2) if lp_row else 0.0
                 open_count = int(lp_row[1] or 0) if lp_row else 0
@@ -4338,7 +4370,7 @@ def api_simulation_daily_pnl():
                 WHERE owner=? AND exit_time IS NOT NULL
                 GROUP BY month_key
                 ORDER BY month_key ASC
-            ''', (owner,))
+            ''', (effective_owner,))
             monthly_breakdown = [
                 {"month": r["month_key"], "trades": r["cnt"], "pnl": round(float(r["pnl"] or 0.0), 2)}
                 for r in c.fetchall()
@@ -4361,7 +4393,7 @@ def api_simulation_daily_pnl():
                 SELECT COUNT(*), COALESCE(SUM(pnl_val), 0.0), SUM(CASE WHEN pnl_val > 0 THEN 1 ELSE 0 END)
                 FROM trades
                 WHERE owner=? AND exit_time IS NOT NULL AND date_str >= ?
-            ''', (owner, monday_str))
+            ''', (effective_owner, monday_str))
             wk_row = c.fetchone()
             wk_trades = int(wk_row[0] or 0)
             wk_closed_pnl = round(float(wk_row[1] or 0.0), 2)
@@ -4383,7 +4415,7 @@ def api_simulation_daily_pnl():
             }
 
             from services.statistics_engine import StatisticsEngine
-            performance = StatisticsEngine.get_trade_performance(owner)
+            performance = StatisticsEngine.get_trade_performance(effective_owner)
             # Haftalık hedef: takvim haftasının simülasyon bakiyesi.
             # /api/v8/weekly ile aynı hafta tanımı kullanılır; iki ekran
             # farklı yüzde göstermesin.
@@ -5539,7 +5571,7 @@ def api_v8_radar_breakout():
     try:
         _al_cands = [x for x in breakout_list if (x.get("entry_status") or "").upper() == "ENTER"]
         if _al_cands:
-            auto_send_v8_signals(_al_cands)
+            # Trade Log disinda kayitsiz otomatik Telegram AL spami kapatildi (manuel paylasim hala aktif)
             try:
                 from v8_engine.learning import OutcomeEngine
                 _oe = OutcomeEngine()
