@@ -1,0 +1,23 @@
+name: VARANTRADAR PythonAnywhere Simulation Tick
+
+on:
+  schedule:
+    # 09:00-18:00 Türkiye time (UTC+3), every 5 minutes, weekdays.
+    - cron: "*/5 6-15 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: varantradar-simulation-tick
+  cancel-in-progress: true
+
+jobs:
+  simulation-tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run one live simulation cycle
+        env:
+          SIM_URL: https://varantradarpro.pythonanywhere.com/api/system/simulation_tick?token=pro8_sync
+        run: |
+          set -e
+          curl --fail --silent --show-error --max-time 90 "$SIM_URL"
+          echo
