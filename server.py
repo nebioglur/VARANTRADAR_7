@@ -3063,6 +3063,63 @@ def api_system_network_test():
     res["symbols_count"] = len(GLOBAL_DASHBOARD_CACHE.get("all_symbols_stats", {})) if isinstance(GLOBAL_DASHBOARD_CACHE, dict) else 0
     return jsonify(res)
 
+@app.route('/api/system/simulation_tick', methods=['GET', 'POST'])
+def api_system_simulation_tick():
+    """Lightweight external scheduler hook for PythonAnywhere.
+    Refreshes current TradingView dashboard data and runs exactly one simulation cycle.
+    It is intentionally stateless so GitHub Actions/UptimeRobot can trigger it.
+    """
+    token = request.args.get('token') or request.form.get('token')
+    if token != 'pro8_sync' and not session.get('logged_in'):
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+
+    try:
+        from zoneinfo import ZoneInfo
+        now_ist = datetime.now(ZoneInfo("Europe/Istanbul"))
+        weekday = now_ist.weekday() < 5
+        in_session = (
+            now_ist.replace(hour=9, minute=50, second=0, microsecond=0)
+            <= now_ist
+            <= now_ist.replace(hour=18, minute=15, second=0, microsecond=0)
+        )
+        if not weekday or not in_session:
+            return jsonify({
+                "status": "ok",
+                "ran": False,
+                "reason": "market_session_closed",
+                "server_time": now_ist.isoformat()
+            })
+
+        today_str = now_ist.strftime("%Y-%m-%d")
+        from data.providers.tradingview_provider import TradingViewBulkProvider
+
+        fresh = TradingViewBulkProvider().build_dashboard_data()
+        if not fresh or len(fresh.get("all_symbols_stats", {})) < 50:
+            return jsonify({
+                "status": "error",
+                "ran": False,
+                "message": "TradingView live data unavailable",
+                "updated": len((fresh or {}).get("all_symbols_stats", {}))
+            }), 503
+
+        global GLOBAL_DASHBOARD_CACHE
+        GLOBAL_DASHBOARD_CACHE = fresh
+        save_dashboard_cache(GLOBAL_DASHBOARD_CACHE)
+
+        owner = get_owner_key()
+        ok = _sync_signals_and_run_simulation(today_str, fresh, owner=owner)
+        return jsonify({
+            "status": "success" if ok else "error",
+            "ran": True,
+            "simulation": bool(ok),
+            "date": today_str,
+            "server_time": now_ist.isoformat(),
+            "symbols": len(fresh.get("all_symbols_stats", {}))
+        }), (200 if ok else 500)
+    except Exception as e:
+        print(f"[SIM TICK ERROR] {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 @app.route('/api/system/fast_scan', methods=['GET', 'POST'])
 def api_system_fast_scan():
     """Hizli sekilde TradingView ve YFinance ile BIST hisselerinin guncel fiyatlarini ceker ve cache_date'i bugune alir."""
